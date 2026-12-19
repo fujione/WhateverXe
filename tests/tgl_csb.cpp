@@ -102,6 +102,16 @@ static void eventTests() {
 	check(2, 2, true, 0, Kind::NewQueueComplete, 63, 0);
 	// Captured r82 event3: keep an explicit invalid classification. No bypass.
 	assert(classify(0x0001000000010000ULL).kind == Kind::Invalid);
+	// Two more same-identity failures. A new queue bit or a distinct
+	// submission counter changes how the very same context ID is handled.
+	for (uint64_t raw : {0x0002800000028000ULL, 0x0003000000030000ULL}) {
+		const auto event = classify(raw);
+		assert(event.away == event.to && !event.newQueue && !event.detail);
+		assert(event.kind == Kind::Invalid && handlerFor(event) == Handler::Invalid);
+		assert(classify(raw | 1ULL).kind == Kind::LiteRestore);
+		assert(classify(raw | (1ULL << 26)).kind == Kind::ElementComplete);
+		assert(classify(raw | (1ULL << 58)).kind == Kind::ElementComplete);
+	}
 	for (unsigned detail = 6; detail <= 15; ++detail) {
 		check(1, 2, false, detail, Kind::Invalid);
 		check(1, idle, true, detail, Kind::Invalid);
