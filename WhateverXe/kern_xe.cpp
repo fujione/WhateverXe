@@ -16738,6 +16738,10 @@ struct TGLCSBEngine {
  bool hardwareReady {false};
  uint64_t consumed {}, retries {}, fallback {}, resets {}, lastRaw {};
  uint32_t modeAtInit {UINT32_MAX};
+ // Diagnostic only. Under existing per-streamer serialization, retain the
+ // last three samples before dispatch, independent of the startup trace cap.
+ uint64_t observed[3] {};
+ unsigned observedCount {}, lastSource {}, lastRetry {};
 // Exact donor kIGHwCsDesc has six 0x79-byte records, IDs0..5. The scheduler's
 // `index > 4` exit is AFTER construction, so it also constructs ID5.
 } tglCSBEngines[6];
@@ -16794,7 +16798,7 @@ void tglCSBInitialize(void *streamer,uint32_t flags=0) {
  TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];
  // Called before the first submission, wake reset, or GPU-reset replay. Never
  // at reset's return: that method can submit GPU work before it returns.
- engine.streamer=streamer;TGLCSB::initialize(engine.state,io);
+ engine.observedCount=0;engine.streamer=streamer;TGLCSB::initialize(engine.state,io);
  engine.modeAtInit=*reinterpret_cast<volatile uint32_t *>(io.bar+io.modeReg);
  *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)=engine.state.head;
  engine.hardwareReady=true;++engine.resets;
@@ -16912,7 +16916,7 @@ bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,un
   // storage here, but defer forcewake/MMIO until the first submission or the
   // native wake-reset entry point, where that hardware access is established.
   TGLCSBIO io(streamer,0);auto &e=tglCSBEngines[io.engine];
-  e.streamer=streamer;e.hardwareReady=false;
+  e.observedCount=0;e.streamer=streamer;e.hardwareReady=false;
   io.writeTail(TGLCSB::ResetIndex);
   for (unsigned i=0;i<TGLCSB::Capacity;++i) io.writeEntry(i,TGLCSB::Sentinel);
   io.flushEntriesAndTail();e.state.head=TGLCSB::ResetIndex;e.state.error=TGLCSB::Error::None;
@@ -16932,6 +16936,10 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
   PANIC("igfx","CSB12 native/software head mismatch e=%u",io.engine);
  auto consume=[&](const TGLCSB::Sample &sample) {
   const auto event=TGLCSB::classify(sample.raw);const auto entry=TGLCSB::legacyEntry(event);
+  engine.observed[2]=engine.observed[1];engine.observed[1]=engine.observed[0];
+  engine.observed[0]=sample.raw;
+  if (engine.observedCount<3) ++engine.observedCount;
+  engine.lastSource=static_cast<unsigned>(sample.source);engine.lastRetry=sample.retries;
   engine.lastRaw=sample.raw;engine.retries+=sample.retries;
   engine.fallback+=sample.source==TGLCSB::Source::MMIO;
   *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)=engine.state.head;
@@ -16999,9 +17007,12 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
   const auto ptr=*reinterpret_cast<volatile uint32_t *>(io.bar+io.pointerReg);
   const auto mode=*reinterpret_cast<volatile uint32_t *>(io.bar+io.modeReg);
   char reason[1800];
-  size_t used=snprintf(reason,sizeof(reason),"CSB12-intake e=%u error=%u head=%u->%u sampledTail=%u mmioTail=%u ptr=%x mode=%x initMode=%x raw=%llx consumed=%llu HWS40..118=",
+  size_t used=snprintf(reason,sizeof(reason),"CSB12-intake e=%u error=%u head=%u->%u sampledTail=%u mmioTail=%u ptr=%x mode=%x initMode=%x raw=%llx consumed=%llu diag1Count=%u lastSrc=%u lastRetry=%u recent=%llx,%llx,%llx HWS40..118=",
    io.engine,static_cast<unsigned>(error),initialHead,engine.state.head,io.sampledTail,io.mmioTail,
-   ptr,mode,engine.modeAtInit,engine.lastRaw,engine.consumed);
+   ptr,mode,engine.modeAtInit,engine.lastRaw,engine.consumed,
+   engine.observedCount,engine.observedCount?engine.lastSource:0,engine.observedCount?engine.lastRetry:0,
+   engine.observedCount?engine.observed[0]:0,engine.observedCount>1?engine.observed[1]:0,
+   engine.observedCount>2?engine.observed[2]:0);
   for (unsigned i=0;i<28 && used<sizeof(reason);++i) {
    const auto raw=*reinterpret_cast<volatile uint64_t *>(io.hwsp+0x40+i*8);
    const int n=snprintf(reason+used,sizeof(reason)-used,"%llx,",raw);
